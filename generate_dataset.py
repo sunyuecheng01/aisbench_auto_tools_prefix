@@ -1,4 +1,5 @@
 import logging
+from itertools import chain
 from transformers import AutoTokenizer
 from data_picker import *
 import os
@@ -81,7 +82,7 @@ def create_dataset(tokenizer_path: str, input_len: int, number: int, prefix_flag
     return output_samples
 
 
-def generate_unique_tokens(tokenizer_path, seed, n, number):
+def generate_unique_tokens(tokenizer_path, seed, n, number, used_markers=None):
     """
     根据模型 tokenizer 和随机种子，生成 n 个不相同的 token，共 number 行数据
 
@@ -124,6 +125,7 @@ def generate_unique_tokens(tokenizer_path, seed, n, number):
         attempts = 0
 
         while len(unique_tokens) < n and attempts < max_attempts:
+            attempts += 1
             # 随机生成 token ID
             token_id = random.randint(0, vocab_size - 1)
 
@@ -138,12 +140,19 @@ def generate_unique_tokens(tokenizer_path, seed, n, number):
 
                 # 可选：跳过特殊 token 或空 token
                 # if token_text.strip() or token_text:  # 保留非空 token
+                if used_markers is not None and not token_text.strip():
+                    continue
                 unique_tokens.append(token_text)
                 seen_tokens.add(token_id)
+                if used_markers is not None and len(unique_tokens) == n:
+                    marker = ''.join(unique_tokens)
+                    if marker in used_markers:
+                        unique_tokens.clear()
+                        seen_tokens.clear()
+                    else:
+                        used_markers.add(marker)
             except:
                 pass
-
-            attempts += 1
 
         if len(unique_tokens) < n:
             print(f"警告：第 {line_idx + 1} 行只生成了 {len(unique_tokens)} 个唯一 token")
@@ -217,8 +226,35 @@ def _truncate_or_pad_text(tokenizer, text, target_len):
     return tokenizer.decode(tokens, skip_special_tokens=True)
 
 
+def prefix_round_path(path, round_index):
+    if round_index == 0:
+        return path
+    stem, ext = os.path.splitext(path)
+    return f"{stem}.round{round_index + 1}{ext}"
+
+
+def prefix_round_markers(tokenizer_path, seed, count, rounds):
+    used_markers = set() if rounds > 1 else None
+    # 先按原顺序生成第一轮标记，以保持后缀采样的随机状态。
+    first = generate_unique_tokens(tokenizer_path, seed, 3, count, used_markers)
+    remaining = (generate_unique_tokens(tokenizer_path, seed + index * count, 3, count, used_markers)
+                 for index in range(1, rounds))
+    return chain((first,), remaining)
+
+
+def write_prefix_rounds(path, prefixes, suffixes, marker_rounds):
+    for index, markers in enumerate(marker_rounds):
+        with open(prefix_round_path(path, index), "w", encoding="utf-8") as out:
+            for i, suffix in enumerate(suffixes):
+                prefix = prefixes[i % len(prefixes)]
+                marker = markers[i]
+                row = {"question": prefix + marker + suffix, "answer": "none",
+                       "prefix_marker_span": [len(prefix), len(prefix) + len(marker)]}
+                out.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
 def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int, save_path, prefix_flag, dp, repeat_rate, seed, prefix_num,
-                                length_mean=None, length_std=None, length_min=None, length_max=None):
+                                length_mean=None, length_std=None, length_min=None, length_max=None, rounds=1):
     base_name = os.path.basename(os.path.normpath(tokenizer_path))
     use_variable_length = (
         (length_mean is not None and length_std is not None)
@@ -260,7 +296,7 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
     # ========== 前缀数据集 ==========
     if use_variable_length:
         return _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path, base_name, dp, repeat_rate, seed, prefix_num,
-                                               length_mean, length_std, length_min, length_max)
+                                               length_mean, length_std, length_min, length_max, rounds)
 
     # -------- 定长前缀数据集（原有逻辑）--------
     prefix_len = int(input_len * repeat_rate)
@@ -282,34 +318,21 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
         return prefix_path, dataset_path
 
     # 前缀后插入3个随机token
-    uniq_token_set = generate_unique_tokens(tokenizer_path, seed, 3, number)
+    marker_rounds = prefix_round_markers(tokenizer_path, seed, number, rounds)
     # 后缀数据
     suffix_len = int(input_len - prefix_len - 3)
     suffix_dataset = create_dataset(tokenizer_path, suffix_len, number, 0)
     if suffix_dataset is None:
         _abort_dataset_failed()
 
-    # 拼接完整数据集
-    dataset = []
-    data_len = 0
-    pbar = tqdm(total=number, desc="Stitching dataset", unit="row") if tqdm else None
-    while data_len < number:
-        single_data = prefix_data[data_len % prefix_num] + uniq_token_set[data_len] + suffix_dataset[data_len]
-        dataset.append(single_data)
-        data_len += 1
-        if pbar:
-            pbar.update(1)
-    if pbar:
-        pbar.close()
-
     dataset_path = os.path.join(save_path, f'GSM8K-in{input_len}-num{number}-{base_name}-repeatRate{repeat_rate}.jsonl')
-    write_data(dataset_path, dataset, number)
+    write_prefix_rounds(dataset_path, prefix_data, suffix_dataset, marker_rounds)
 
     return prefix_path, dataset_path
 
 
 def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path, base_name, dp, repeat_rate, seed, prefix_num,
-                                    length_mean, length_std, length_min, length_max):
+                                    length_mean, length_std, length_min, length_max, rounds=1):
     """变长前缀数据集生成：预采样长度 → 前缀池 → 逐条截断前缀/后缀并拼接"""
     rng = random.Random(seed)
 
@@ -339,9 +362,7 @@ def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path
         write_data(dataset_path, prefix_dataset, number)
         return prefix_path, dataset_path
 
-    # 生成唯一 token 集合（每组3个不同token）
-    uniq_token_set = generate_unique_tokens(tokenizer_path, seed, 3, number)
-
+    marker_rounds = prefix_round_markers(tokenizer_path, seed, number, rounds)
     # 后缀池：生成最大后缀长度，逐条截断
     max_suffix_len = max(rl - cl - 3 for rl, cl in zip(real_lens, common_lens))
     if max_suffix_len < 1:
@@ -353,7 +374,7 @@ def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
 
     # 逐条拼接
-    dataset = []
+    prefixes, suffixes = [], []
     pbar = tqdm(total=number, desc="Stitching dataset (variable)", unit="row") if tqdm else None
     for idx in range(number):
         rl = real_lens[idx]
@@ -374,8 +395,8 @@ def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path
         else:
             suffix_text = ""
 
-        single_data = prefix_text + uniq_token_set[idx] + suffix_text
-        dataset.append(single_data)
+        prefixes.append(prefix_text)
+        suffixes.append(suffix_text)
 
         if pbar:
             pbar.update(1)
@@ -384,7 +405,7 @@ def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path
 
     length_tag = _build_length_tag(input_len, length_mean, length_std, length_min, length_max)
     dataset_path = os.path.join(save_path, f'GSM8K-{length_tag}-num{number}-{base_name}-repeatRate{repeat_rate}.jsonl')
-    write_data(dataset_path, dataset, number)
+    write_prefix_rounds(dataset_path, prefixes, suffixes, marker_rounds)
 
     logging.info(f"  max_common_len={max_common_len}, max_suffix_len={max_suffix_len}")
     logging.info(f"  avg_hit_ratio={sum(c / r for c, r in zip(common_lens, real_lens)) / len(real_lens):.2%}")

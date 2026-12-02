@@ -8,6 +8,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from config import *
 from generate_dataset import *
+from custom_dataset import prepare_custom_rounds, prepare_fresh_suffix_rounds
 from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
 logging.getLogger().setLevel(logging.INFO)
@@ -30,7 +31,9 @@ def parse_arguments():
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
-    parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
+    parser.add_argument("--warmup_only", action="store_true", help="warm the shared prefixes and exit")
+    parser.add_argument("--fresh_suffix", action="store_true", help="generate a new full suffix for each measurement request")
+    parser.add_argument("--seed", type=int, help="dataset random seed (custom markers are random unless set)")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
     parser.add_argument("--length_mean", type=int, default=None, help="gaussian mean for variable length")
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
@@ -54,7 +57,7 @@ def symlink_force(target, link_name):
             raise e
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
-                         length_mean=None, length_std=None, length_min=None, length_max=None):
+                         length_mean=None, length_std=None, length_min=None, length_max=None, rounds=1):
     if not os.path.exists(dataset_path):
         logging.warning(f"dataset work path {dataset_path} not exist. creating it automatically.")
         os.makedirs(dataset_path, exist_ok=True)
@@ -63,7 +66,7 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
     base_name = os.path.basename(os.path.normpath(model_path))
     if dataset_type == "prefix_cache":
         prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp,repeat_rate,seed,prefix_num,
-                                                                             length_mean, length_std, length_min, length_max)
+                                                                             length_mean, length_std, length_min, length_max, rounds)
         logging.info("[完成] 数据集已生成：")
         logging.info(f"  - 公共前缀：{prefix_jsonl_path}  (行数={dp*prefix_num})")
         logging.info(f"  - 数据集：  {dataset_jsonl_path} (行数={data_num})")
@@ -348,9 +351,12 @@ if __name__ == '__main__':
     npu_num = args.npu_num
     prefix_num = args.prefix_num
     repeat_rate = parse_prefix_ratio(args.repeat_rate)
-    prefix_test = args.prefix_test
-    dataset_type = args.dataset_type
-    seed = args.seed
+    prefix_test = args.prefix_test or args.warmup_only
+    fresh_suffix = args.fresh_suffix or args.warmup_only
+    if fresh_suffix and not 0 < repeat_rate < 1:
+        raise ValueError("--warmup_only / --fresh_suffix 需要 0 < --repeat_rate < 1")
+    dataset_type = "prefix_cache" if fresh_suffix and dataset_path_input == "none" else args.dataset_type
+    seed = args.seed if args.seed is not None else 1
     dp = args.dp
     length_mean = args.length_mean
     length_std = args.length_std
@@ -358,6 +364,8 @@ if __name__ == '__main__':
     length_max = args.length_max
     reset_corpus = args.reset_corpus
     reverse_dataset = args.reverse_dataset
+    if test_times < 1:
+        raise ValueError("--repeat 必须至少为 1")
     # 逆序分块：正常情况请求集按 prefix_num 循环；repeat_rate=100% 时请求集直接
     # 循环含 dp 副本的 prefix_dataset，周期变成 dp*prefix_num，块大小必须跟着变
     reverse_block = dp * prefix_num if repeat_rate >= 1 else prefix_num
@@ -429,17 +437,34 @@ if __name__ == '__main__':
         api_test_type = "VLLMCustomAPIChatStream"
         api_test_abbr = "vllm-api-stream-chat"
 
+    custom_rounds = None
     if dataset_path_input == "none":
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
-                                                              length_mean, length_std, length_min, length_max)
+                                                              length_mean, length_std, length_min, length_max,
+                                                              1 if fresh_suffix else test_times)
     else:
         # 指定数据集路径逻辑
         if not os.path.exists(dataset_path_input):
             logging.error(f"Dataset {dataset_path_input} is not exist.")
             sys.exit(1)
-        src_file_data = dataset_path_input
+        src_file_data = os.path.abspath(dataset_path_input)
         src_file_prefix = ""
+        if 0 < repeat_rate < 1 and not fresh_suffix:
+            src_file_prefix, custom_rounds = prepare_custom_rounds(
+                src_file_data, DATASET_PATH, repeat_rate, test_times,
+                lambda: AutoTokenizer.from_pretrained(MODEL_PATH, use_fast=True),
+                args.seed, warmup_copies=dp if prefix_test else 0,
+            )
+        elif dataset_type == "prefix_cache" and prefix_test and not fresh_suffix:
+            raise ValueError("指定数据集并预热时，请设置 0 < --repeat_rate < 1 以定位前缀")
 
+    if fresh_suffix:
+        logging.info("手动调整并发时请复用此 --dataset 路径: %s", os.path.abspath(src_file_data))
+        src_file_prefix, custom_rounds = prepare_fresh_suffix_rounds(
+            src_file_data, DATASET_PATH, repeat_rate, test_times,
+            AutoTokenizer.from_pretrained(MODEL_PATH, use_fast=True),
+            args.seed, prefix_count=prefix_num, warmup_copies=dp if prefix_test else 0,
+        )
     dst_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gsm8k")
 
     # 判断 aisbench 的 gsm8k 文件夹是否存在在
@@ -457,16 +482,17 @@ if __name__ == '__main__':
     
     # 生成 aisbench 命令
     ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
+    if fresh_suffix and not test_accuracy:
+        # The Linux benchmark command logs through tee. Propagate an AISBench failure.
+        ais_bench_cmd = ["bash", "-o", "pipefail", "-c", ais_bench_cmd]
     logging.info(f"test start, use command: {ais_bench_cmd}")
     
     # 执行命令    
-    if dataset_type == "prefix_cache":
+    if dataset_type == "prefix_cache" or custom_rounds is not None:
+        pod_info = POD_INFO or [HOST_IP + ":" + HOST_PORT]
+        measure_hits = prefix_test or custom_rounds is not None
         # 前缀数据集测试
         if prefix_test:
-            if not POD_INFO:
-                pod_info = [HOST_IP+":"+HOST_PORT]
-            else:
-                pod_info = POD_INFO
             logging.info(f"pod_info: {pod_info}")
             
             logging.info(f"[开始] 前缀数据集测试")
@@ -478,7 +504,7 @@ if __name__ == '__main__':
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            subprocess.run(ais_bench_cmd, shell=isinstance(ais_bench_cmd, str), check=True)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -487,30 +513,26 @@ if __name__ == '__main__':
             
             # 保存前缀测试结果
             save_result(0, npu_num, repeat_rate)
-            logging.info(f"[开始] 全量数据集测试")
-            # 命中率计算
-            query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
-            
-            modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir,
-                                             reverse_dataset=reverse_dataset,
-                                             block_size=reverse_block)
-            # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
-            
-            query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
-            cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external, query_tokens_new,
-                                query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
-        else:
-            logging.info(f"[开始] 全量数据集测试")
-            modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir,
-                                             reverse_dataset=reverse_dataset,
-                                             block_size=reverse_block)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
+            if args.warmup_only:
+                logging.info("预热结束。下次使用同一数据集与 --fresh_suffix，按需设置 --concurrency。")
+                sys.exit(0)
+
+        modify_aisbench_api(concurrency, str(output_len))
+        for index in range(test_times):
+            path = src_file_data
+            if custom_rounds is not None:
+                path = next(custom_rounds)
+            elif dataset_path_input == "none" and repeat_rate < 1:
+                path = prefix_round_path(src_file_data, index)
+            logging.info("正式测量 %d/%d，数据集 %s", index + 1, test_times, path)
+            generate_test_dataset(path, dst_dir, reverse_dataset=reverse_dataset, block_size=reverse_block)
+            if measure_hits:
+                before = get_pod_metrics_info(pod_info)
+            subprocess.run(ais_bench_cmd, shell=isinstance(ais_bench_cmd, str), check=True)
+            if measure_hits:
+                after = get_pod_metrics_info(pod_info)
+                cal_prefix_hit_info(*before, *after)
+            save_result(request_rate, npu_num, repeat_rate)
 
     else:
         logging.info(f"[开始] 全量数据集测试")
@@ -527,5 +549,4 @@ if __name__ == '__main__':
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     
-    # 保存结果
-    save_result(request_rate, npu_num, repeat_rate)
+        save_result(request_rate, npu_num, repeat_rate)

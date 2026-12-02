@@ -71,14 +71,16 @@ POD_INFO = []
 | --request_rate | float |请求频率，默认0  |
 | --test_type | str |text or stream，测试流式or非流式，默认流式即stream |
 | --dataset | str | 数据集路径，可指定测试数据集，仅限gsm8k格式 |
-| --repeat | int | 单条命令的测试次数，默认值1，注：数据采集功能只能采集最后一次测试数据 |
+| --repeat | int | 正式测量轮数，默认 1。自动生成的前缀数据集按轮测量并保存结果，普通数据集重复使用同一份文件并采集最后一次结果。 |
 | --enable_think | bool | DeepSeek V3.1模型开启think功能，默认值false |
 | --test_accuracy | bool | 测试精度，仅支持gsm8k数据集，默认值false |
 | --npu_num | int | npu卡数，用于计算单卡吞吐，默认值1 |
 | --dataset_type| str | normal or prefix_cache，一般数据集or带前缀数据集，默认值normal|
 | --prefix_num | int | 前缀个数，默认值1 |
-| --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
+| --repeat_rate| str | 前缀占输入 token 的比例，默认 0；接受 `50%` 或 `0.5`。指定 JSONL 时，位于 0 和 1 之间的值会启用逐轮替换标记。 |
 | --prefix_test| bool | 是否在全量数据集测试前，先测试一遍前缀，默认值false|
+| --warmup_only | flag | 只发送公共前缀并退出。用于手动分次调并发。 |
+| --fresh_suffix | flag | 每条正式请求重新生成完整后缀，校验拼接后的前缀 token 和总 token 数。 |
 | --seed| int | 随机种子，仅适用生成带前缀数据集，不同seed生成的随机token不重复，默认值1 |
 | --dp| int | dp域数量，默认值1 ，保证模型推理时前缀会预热到每个dp域上|
 | --reverse_dataset | bool | 按 prefix_num 分块生成回文全量数据集，默认 false |
@@ -173,6 +175,42 @@ python3 aisbench_test.py --input_len 2048 --output_len 2048 --data_num 160 --con
 `
 python3 aisbench_test.py --input_len 2048 --output_len 2048 --data_num 160 --concurrency 40 --request_rate 10 --dataset_type prefix_cache --repeat_rate 0.5 --prefix_test --dp 2
 `
+
+同一批前缀只预热一次、连续测五轮约 50% token 命中时，可运行：
+
+```bash
+python3 aisbench_test.py --dataset_type prefix_cache --prefix_test --repeat 5 \
+    --input_len 8192 --repeat_rate 0.5 --prefix_num 4 --data_num 160 \
+    --output_len 16 --concurrency 40 --dp 2
+```
+
+在工具目录运行，将 `--dp` 设置为实际 DP 数。此例只占用 4 条未使用的前缀语料。后缀按请求生成一次并跨轮复用，各轮在公共前缀后插入不同的标记。脚本生成每轮的 JSONL，预热后单独计算每个正式轮次的命中率。实际命中率取决于分词、块对齐、路由和缓存驻留情况。
+
+**一次预埋，手动修改并发。** 环境配置、逐次执行示例和结果解读见[一次预热，手动调整并发测试 50% 前缀命中](manual_prefix_concurrency.md)。在同一个运行中的推理服务上，先单独执行一次：
+
+```bash
+python3 aisbench_test.py --dataset /data/requests.jsonl --repeat_rate 0.5 --warmup_only --dp 2
+```
+
+准备好测量时单独执行下面的命令。以后每次只改 `--concurrency`，例如从 8 改到 32，再改到 64。每次调用默认只测一轮并单独采集命中率。
+
+```bash
+python3 aisbench_test.py --dataset /data/requests.jsonl --repeat_rate 0.5 --fresh_suffix \
+    --concurrency 8 --output_len 16
+```
+
+保持数据集、tokenizer、前缀比例和 `--prefix_num` 一致。默认一个共享前缀，取数据集中最长请求的开头；等长输入共用相同的前半段，变长输入按各自长度取相应的前缀。设置多个前缀时按输入行轮流分组，每组选择自己的模板。每条请求的后半段由 GSM8K 词汇随机采样生成，保留原输入 token 总数，适合性能测试。省略 `--seed` 可以让独立调用使用新后缀，指定相同 seed 用于复现实验。预热和测量使用实际服务的 DP 配置；多 DP 指标通过 `config.py` 的 `POD_INFO` 采集。数据集内的公共前缀比例是构造目标，实际命中率由服务端指标给出。
+
+已有 JSONL 也可只按轮替换三个标记字符：
+
+```bash
+python3 aisbench_test.py --dataset /data/requests.jsonl --repeat_rate 0.9 \
+    --repeat 5 --output_len 16 --concurrency 40
+```
+
+每轮（含第一轮）均从原始 `question` 生成测量数据，只将边界处的标记换成三个随机英文字母或数字。可加 `--prefix_test --dp 2` 在正式测量前预热一次；可加 `--seed 123` 复现相同的标记序列。未指定 seed 时，各次运行独立随机。脚本将当前测量副本写在 `DATASET_PATH/custom-prefix-*/measurement.jsonl`，每轮分别记录指标。
+
+本工具新生成的前缀数据集会在每行记录 `prefix_marker_span: [start, end]`（字符下标，左闭右开），可精确替换原标记，即使旧标记有多个字符组成一个 token。缺少该字段时，用模型的 fast tokenizer 对每行原文分词，以第 `floor(token数 × repeat_rate)` 个 token 的起点（从 0 计数）作为边界，替换此处三个字符。旧文件若用三个随机 **token** 作为标记且需精确保留两侧文本，可在 JSONL 中补充真实的字符区间。自定义数据集省略 `--repeat_rate`、设为 0 或 1 时按原文重放。
 
 4、测试2k/2k带前缀的gsm8k数据集性能，前缀个数3，数据集前缀重复率73%，不预热前缀直接跑完整数据集
 
