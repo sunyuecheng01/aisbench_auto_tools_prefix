@@ -1,12 +1,80 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from custom_dataset import prepare_custom_rounds, prepare_fresh_suffix_rounds
+from named_dataset import bind_dataset, dataset_directory, read_binding
 
 
 class CustomDatasetTest(unittest.TestCase):
+    def test_named_dataset_rejects_overwritten_input_and_keeps_names_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "requests.jsonl"
+            source.write_text('{"question":"abcdefgh"}', encoding="utf-8")
+            original_stat = source.stat()
+            first_dir = dataset_directory(tmp, "v1")
+            first = bind_dataset(first_dir, "v1", source, 0.5, 2)
+            self.assertEqual(read_binding(first_dir), first)
+            self.assertEqual(bind_dataset(first_dir, "v1", source, 0.5, 2), first)
+            with self.assertRaisesRegex(ValueError, "prefix_num=2"):
+                bind_dataset(first_dir, "v1", source, 0.5, 1)
+            source.write_text('{"question":"ABCDEFGH"}', encoding="utf-8")
+            os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "新的 --nic_name"):
+                bind_dataset(first_dir, "v1", source, 0.5, 2)
+            second = bind_dataset(dataset_directory(tmp, "v2"), "v2", source, 0.5, 2)
+            self.assertNotEqual(first["sha256"], second["sha256"])
+            self.assertEqual(read_binding(first_dir), first)
+
+    def test_layout_cache_skips_source_tokenization_and_tracks_inputs(self):
+        class Tokenizer:
+            name_or_path = "demo"
+            is_fast = True
+
+            def __init__(self, vocab):
+                self.backend_tokenizer = self
+                self.vocab = vocab
+                self.batch_calls = []
+
+            def to_str(self):
+                return self.vocab
+
+            def encode(self, text, **kwargs):
+                return list(map(ord, text))
+
+            def __call__(self, text, **kwargs):
+                if isinstance(text, list):
+                    self.batch_calls.append((len(text), kwargs.get("return_offsets_mapping", False)))
+                    encodings = [self(item, **kwargs) for item in text]
+                    return {key: [item[key] for item in encodings] for key in encodings[0]}
+                return {"input_ids": self.encode(text), "offset_mapping": [(i, i+1) for i in range(len(text))]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp, "source.jsonl")
+            src.write_text('\n'.join(json.dumps({"question": q, "id": i}) for i, q in
+                                     enumerate(["x" * 32, "y" * 40, "z" * 48, "w" * 32])), encoding="utf-8")
+            def prepare(ratio=0.5, groups=2, vocab="one", tokenizer=None):
+                return prepare_fresh_suffix_rounds(src, tmp, ratio, 1, tokenizer or Tokenizer(vocab), 42, groups, 1)
+
+            tokenizer = Tokenizer("one")
+            warm, first = prepare(tokenizer=tokenizer)
+            expected = Path(next(first)).read_bytes()
+            self.assertEqual(tokenizer.batch_calls, [(4, True), (4, False)])
+            with patch("custom_dataset._build_layout", side_effect=AssertionError("re-tokenized input")):
+                warm_cached, second = prepare()
+                self.assertEqual(Path(warm_cached).read_bytes(), Path(warm).read_bytes())
+                self.assertEqual(Path(next(second)).read_bytes(), expected)
+            prepare(ratio=0.75)
+            prepare(groups=1)
+            prepare(vocab="two")
+            with src.open("a", encoding="utf-8") as f:
+                f.write('\n{"question":"another input"}\n')
+            prepare()
+            self.assertEqual(len(list(Path(tmp).glob("fresh-layout-*.json"))), 5)
+
     def test_independent_invocations_warm_once_and_replace_complete_suffixes(self):
         class CharacterTokenizer:
             def encode(self, text, **kwargs):

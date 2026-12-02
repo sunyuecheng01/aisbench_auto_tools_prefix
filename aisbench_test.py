@@ -6,9 +6,11 @@ import logging
 import subprocess
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from tempfile import mkdtemp
 from config import *
 from generate_dataset import *
 from custom_dataset import prepare_custom_rounds, prepare_fresh_suffix_rounds
+from named_dataset import bind_dataset, dataset_directory, read_binding
 from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
 logging.getLogger().setLevel(logging.INFO)
@@ -23,13 +25,14 @@ def parse_arguments():
     parser.add_argument("--request_rate", type=str, default="0", help="request rate")
     parser.add_argument("--test_type", type=str, default="stream", help="text or stream")
     parser.add_argument("--dataset", type=str, default="none", help="dataset path")
+    parser.add_argument("--nic_name", help="required dataset name for --warmup_only / --fresh_suffix")
     parser.add_argument("--repeat", type=int, default=1, help="number of test repeat times")
     parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking for ds v3.1")
     parser.add_argument("--test_accuracy", action='store_true', default=False, help="test accuracy")
     parser.add_argument("--npu_num", type=int, default=1, help="npu numbers")
     parser.add_argument("--dataset_type", type=str, default="normal", help="normal or prefix_cache")
-    parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
-    parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
+    parser.add_argument("--prefix_num", type=int, help="prefix numbers (default: 1, or reuse the named value)")
+    parser.add_argument("--repeat_rate", help="dataset repeat rate (default: 0, or reuse the named value)")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
     parser.add_argument("--warmup_only", action="store_true", help="warm the shared prefixes and exit")
     parser.add_argument("--fresh_suffix", action="store_true", help="generate a new full suffix for each measurement request")
@@ -55,6 +58,7 @@ def symlink_force(target, link_name):
             os.symlink(target, link_name)
         else:
             raise e
+    logging.info("symlink 就绪: %s", link_name)
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
                          length_mean=None, length_std=None, length_min=None, length_max=None, rounds=1):
@@ -349,12 +353,27 @@ if __name__ == '__main__':
     enable_think = args.enable_think
     test_accuracy = args.test_accuracy
     npu_num = args.npu_num
-    prefix_num = args.prefix_num
-    repeat_rate = parse_prefix_ratio(args.repeat_rate)
+    prefix_num = 1 if args.prefix_num is None else args.prefix_num
+    repeat_rate = parse_prefix_ratio(args.repeat_rate) if args.repeat_rate is not None else 0.0
     prefix_test = args.prefix_test or args.warmup_only
     fresh_suffix = args.fresh_suffix or args.warmup_only
-    if fresh_suffix and not 0 < repeat_rate < 1:
-        raise ValueError("--warmup_only / --fresh_suffix 需要 0 < --repeat_rate < 1")
+    named_dir = None
+    if fresh_suffix:
+        named_dir = dataset_directory(DATASET_PATH, args.nic_name)
+        binding = read_binding(named_dir)
+        if binding is not None:
+            if args.repeat_rate is None:
+                repeat_rate = binding["repeat_rate"]
+            if args.prefix_num is None:
+                prefix_num = binding["prefix_num"]
+            if dataset_path_input == "none":
+                dataset_path_input = binding["source"]
+        elif dataset_path_input == "none" and not prefix_test:
+            raise ValueError(f"未找到 --nic_name {args.nic_name!r}。请先用 --warmup_only 生成或用 --dataset 绑定文件。")
+        if not 0 < repeat_rate < 1 or prefix_num < 1:
+            raise ValueError("首次绑定需要 0 < --repeat_rate < 1 且 --prefix_num >= 1")
+    elif args.nic_name is not None:
+        raise ValueError("--nic_name 用于 --warmup_only 或 --fresh_suffix")
     dataset_type = "prefix_cache" if fresh_suffix and dataset_path_input == "none" else args.dataset_type
     seed = args.seed if args.seed is not None else 1
     dp = args.dp
@@ -439,7 +458,11 @@ if __name__ == '__main__':
 
     custom_rounds = None
     if dataset_path_input == "none":
-        src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
+        generation_path = DATASET_PATH
+        if named_dir is not None:
+            named_dir.mkdir(parents=True, exist_ok=True)
+            generation_path = mkdtemp(prefix="generated-", dir=named_dir)
+        src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, generation_path, prefix_num, repeat_rate, seed,
                                                               length_mean, length_std, length_min, length_max,
                                                               1 if fresh_suffix else test_times)
     else:
@@ -459,11 +482,17 @@ if __name__ == '__main__':
             raise ValueError("指定数据集并预热时，请设置 0 < --repeat_rate < 1 以定位前缀")
 
     if fresh_suffix:
-        logging.info("手动调整并发时请复用此 --dataset 路径: %s", os.path.abspath(src_file_data))
+        binding = bind_dataset(named_dir, args.nic_name, src_file_data, repeat_rate, prefix_num)
+        src_file_data = binding["source"]
+        logging.info("已确认 --nic_name %s，数据集: %s", args.nic_name, src_file_data)
+        logging.info("正在加载 tokenizer: %s", MODEL_PATH)
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, use_fast=True)
+        logging.info("正在准备前缀布局: %s", src_file_data)
         src_file_prefix, custom_rounds = prepare_fresh_suffix_rounds(
-            src_file_data, DATASET_PATH, repeat_rate, test_times,
-            AutoTokenizer.from_pretrained(MODEL_PATH, use_fast=True),
+            src_file_data, named_dir, repeat_rate, test_times,
+            tokenizer,
             args.seed, prefix_count=prefix_num, warmup_copies=dp if prefix_test else 0,
+            source_digest=binding["sha256"],
         )
     dst_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gsm8k")
 
@@ -502,8 +531,10 @@ if __name__ == '__main__':
             dst_file = generate_test_dataset(src_file_prefix, dst_dir)
 
             # 命中率计算
+            logging.info("正在采集预热前的 vLLM 指标")
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
+            logging.info("启动 AISBench 预热进程")
             subprocess.run(ais_bench_cmd, shell=isinstance(ais_bench_cmd, str), check=True)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
@@ -514,7 +545,7 @@ if __name__ == '__main__':
             # 保存前缀测试结果
             save_result(0, npu_num, repeat_rate)
             if args.warmup_only:
-                logging.info("预热结束。下次使用同一数据集与 --fresh_suffix，按需设置 --concurrency。")
+                logging.info("预热结束。下次使用 --nic_name %s --fresh_suffix，按需设置 --concurrency。", args.nic_name)
                 sys.exit(0)
 
         modify_aisbench_api(concurrency, str(output_len))
@@ -527,7 +558,9 @@ if __name__ == '__main__':
             logging.info("正式测量 %d/%d，数据集 %s", index + 1, test_times, path)
             generate_test_dataset(path, dst_dir, reverse_dataset=reverse_dataset, block_size=reverse_block)
             if measure_hits:
+                logging.info("正在采集本轮开始前的 vLLM 指标")
                 before = get_pod_metrics_info(pod_info)
+            logging.info("启动 AISBench 正式测量进程，并发 %s", concurrency)
             subprocess.run(ais_bench_cmd, shell=isinstance(ais_bench_cmd, str), check=True)
             if measure_hits:
                 after = get_pod_metrics_info(pod_info)

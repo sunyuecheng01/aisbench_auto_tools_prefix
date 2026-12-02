@@ -71,6 +71,7 @@ POD_INFO = []
 | --request_rate | float |请求频率，默认0  |
 | --test_type | str |text or stream，测试流式or非流式，默认流式即stream |
 | --dataset | str | 数据集路径，可指定测试数据集，仅限gsm8k格式 |
+| --nic_name | str | 一次预热及后续测量使用的数据集名称，`--warmup_only` 和 `--fresh_suffix` 必填。 |
 | --repeat | int | 正式测量轮数，默认 1。自动生成的前缀数据集按轮测量并保存结果，普通数据集重复使用同一份文件并采集最后一次结果。 |
 | --enable_think | bool | DeepSeek V3.1模型开启think功能，默认值false |
 | --test_accuracy | bool | 测试精度，仅支持gsm8k数据集，默认值false |
@@ -189,17 +190,18 @@ python3 aisbench_test.py --dataset_type prefix_cache --prefix_test --repeat 5 \
 **一次预埋，手动修改并发。** 环境配置、逐次执行示例和结果解读见[一次预热，手动调整并发测试 50% 前缀命中](manual_prefix_concurrency.md)。在同一个运行中的推理服务上，先单独执行一次：
 
 ```bash
-python3 aisbench_test.py --dataset /data/requests.jsonl --repeat_rate 0.5 --warmup_only --dp 2
+python3 aisbench_test.py --nic_name prefix50-8k-v1 --dataset /data/requests.jsonl \
+    --repeat_rate 0.5 --warmup_only --dp 2
 ```
 
 准备好测量时单独执行下面的命令。以后每次只改 `--concurrency`，例如从 8 改到 32，再改到 64。每次调用默认只测一轮并单独采集命中率。
 
 ```bash
-python3 aisbench_test.py --dataset /data/requests.jsonl --repeat_rate 0.5 --fresh_suffix \
+python3 aisbench_test.py --nic_name prefix50-8k-v1 --fresh_suffix \
     --concurrency 8 --output_len 16
 ```
 
-保持数据集、tokenizer、前缀比例和 `--prefix_num` 一致。默认一个共享前缀，取数据集中最长请求的开头；等长输入共用相同的前半段，变长输入按各自长度取相应的前缀。设置多个前缀时按输入行轮流分组，每组选择自己的模板。每条请求的后半段由 GSM8K 词汇随机采样生成，保留原输入 token 总数，适合性能测试。省略 `--seed` 可以让独立调用使用新后缀，指定相同 seed 用于复现实验。预热和测量使用实际服务的 DP 配置；多 DP 指标通过 `config.py` 的 `POD_INFO` 采集。数据集内的公共前缀比例是构造目标，实际命中率由服务端指标给出。
+后续调用用 `--nic_name` 找回其绑定的数据集、前缀比例和前缀数。脚本校验 JSONL 内容的 SHA-256，换数据或改分组时使用新名称。每条请求重新生成完整后缀并保留原输入 token 总数。省略 `--seed` 可让每次独立调用使用新后缀。
 
 已有 JSONL 也可只按轮替换三个标记字符：
 
